@@ -1,0 +1,39 @@
+{
+  "name": "react-loop-detector",
+  "version": "1.0.0",
+  "description": "Zero-config runtime detection and breaking of infinite loops in React useEffect",
+  "main": "dist/index.js",
+  "module": "dist/index.mjs",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch"
+  },
+  "keywords": [
+    "react",
+    "hooks",
+    "useEffect",
+    "infinite-loop",
+    "detection",
+    "debugging",
+    "devtools"
+  ],
+  "peerDependencies": {
+    "react": ">=16.8.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.5"
+  },
+  "license": "MIT",
+  "sideEffects": false
+}
