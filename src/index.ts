@@ -1,38 +1,41 @@
 /**
  * React Loop Detector
  *
- * A lightweight runtime solution for detecting and breaking infinite loops
- * in React applications caused by incorrect useEffect usage.
+ * Two approaches for infinite loop protection:
  *
- * No code changes required - just initialize once at app startup.
+ * 1. **Babel Plugin (Recommended)** - Transforms loops at compile time
+ *    to inject timeout checks. Zero runtime overhead, catches all loops.
  *
- * Based on React 18.3's internal detection mechanisms:
- * - NESTED_PASSIVE_UPDATE_LIMIT = 50 (for useEffect)
- * - NESTED_UPDATE_LIMIT = 50 (for useLayoutEffect)
- * - RE_RENDER_LIMIT = 25 (for render-phase setState)
+ * 2. **Runtime Monitor** - Uses Web Worker to detect when main thread
+ *    is blocked. Works without build changes but can only detect, not prevent.
  *
  * @example
  * ```tsx
- * // In your app's entry point
- * import { initLoopBreaker } from 'react-loop-detector';
+ * // Option 1: Babel plugin (in babel.config.js)
+ * module.exports = {
+ *   plugins: [
+ *     ['react-loop-detector/babel', { timeout: 100 }]
+ *   ]
+ * };
  *
- * if (process.env.NODE_ENV === 'development') {
- *   initLoopBreaker({
- *     onLoopDetected: (info) => {
- *       // Custom handling, e.g., send to error tracking
- *       console.error('Loop detected!', info);
- *     },
- *   });
- * }
+ * // Option 2: Runtime monitor (in app entry)
+ * import { initLoopBreaker } from 'react-loop-detector';
+ * initLoopBreaker({ onBlocked: console.error });
  * ```
  */
 
+// Runtime monitor
 export {
   initLoopBreaker,
   stopLoopBreaker,
-  recordRender,
-  isLoopDetected,
-  resetLoopState,
+  isBlocked,
+  createLoopGuard,
+  createIterationGuard,
+  guard,
   type LoopBreakerConfig,
-  type LoopInfo,
+  type BlockedInfo,
 } from './LoopBreaker';
+
+// Babel plugin
+export { default as babelPlugin } from './babel-plugin';
+export type { LoopProtectOptions } from './babel-plugin';

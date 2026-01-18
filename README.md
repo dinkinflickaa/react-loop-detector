@@ -1,34 +1,13 @@
 # react-loop-detector
 
-Zero-config runtime detection and breaking of infinite loops in React applications.
+Infinite loop protection for JavaScript applications.
 
-## The Problem
+Based on how [CodeSandbox](https://github.com/jsbin/loop-protect) and JS Bin handle this:
 
-Incorrect `useEffect` usage can cause infinite re-render loops that freeze your browser:
+1. **Babel Plugin** - Transforms `while`/`for`/`do-while` loops at build time
+2. **Runtime Guards** - Manual guards for specific loops
 
-```tsx
-// This causes an infinite loop!
-function Counter() {
-  const [count, setCount] = useState(0);
-
-  useEffect(() => {
-    setCount(count + 1); // Sets state that triggers the effect again
-  }, [count]);
-
-  return <div>{count}</div>;
-}
-```
-
-React 18.3 has internal limits (from source code):
-- `RE_RENDER_LIMIT = 25` - for setState during render
-- `NESTED_UPDATE_LIMIT = 50` - for useLayoutEffect loops
-- `NESTED_PASSIVE_UPDATE_LIMIT = 50` - for useEffect loops
-
-But by the time React throws, your browser tab is often already frozen.
-
-## The Solution
-
-This package detects loops **before** they freeze your browser and breaks them automatically.
+> **Note:** This protects against **synchronous loops** (`while`, `for`). It does NOT protect against React useEffect re-render loops - those are async and React handles them internally (throws after 50 nested updates).
 
 ## Installation
 
@@ -36,133 +15,126 @@ This package detects loops **before** they freeze your browser and breaks them a
 npm install react-loop-detector
 ```
 
-## Usage
+## Approach 1: Babel Plugin (Recommended)
 
-Add one line to your app's entry point:
+The Babel plugin automatically transforms all `while`, `for`, and `do-while` loops to include timeout checks. This is the same approach used by CodeSandbox.
 
-```tsx
-// index.tsx or App.tsx
-import { initLoopBreaker } from 'react-loop-detector';
+### Setup
 
-// Initialize in development only
-if (process.env.NODE_ENV === 'development') {
-  initLoopBreaker();
+```js
+// babel.config.js
+module.exports = {
+  plugins: [
+    ['react-loop-detector/dist/babel-plugin', {
+      timeout: 100,           // Break after 100ms (default)
+      // OR use iteration limit:
+      // maxIterations: 10000, // Break after 10000 iterations
+    }]
+  ]
+};
+```
+
+### How It Works
+
+Your code:
+```js
+while (true) {
+  doSomething();
 }
 ```
 
-That's it. No changes to your existing `useEffect` calls required.
-
-## How It Works
-
-1. Hooks into React DevTools' fiber commit events
-2. Tracks render frequency across your entire app
-3. When renders exceed threshold (50 in 100ms by default), it:
-   - Logs detailed error with component stack
-   - Forces React to yield via scheduler hooks
-   - Breaks the loop using MessageChannel/setTimeout interrupts
-   - Auto-recovers after 1 second
-
-## Configuration
-
-```tsx
-initLoopBreaker({
-  // Maximum renders before detection (default: 50, matches React)
-  maxRenders: 50,
-
-  // Time window in ms (default: 100)
-  windowMs: 100,
-
-  // Throw error instead of just warning (default: false)
-  throwOnDetection: false,
-
-  // Auto-recover by breaking the loop (default: true)
-  autoRecover: true,
-
-  // Enable debug logging (default: false)
-  debug: false,
-
-  // Custom handler
-  onLoopDetected: (info) => {
-    // Send to error tracking service
-    errorTracker.captureException(new Error('Infinite loop'), {
-      extra: info,
-    });
-  },
-});
+Gets transformed to:
+```js
+var _loopStart = Date.now();
+while (true) {
+  if (Date.now() - _loopStart > 100) {
+    console.error("Potential infinite loop detected at line 1");
+    break;
+  }
+  doSomething();
+}
 ```
 
-## API
+### Options
 
-### `initLoopBreaker(config?)`
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `timeout` | number | 100 | Milliseconds before breaking loop |
+| `maxIterations` | number | - | Max iterations (alternative to timeout) |
+| `throwOnLoop` | boolean | false | Throw error instead of break |
+| `onLoop` | string | console.error | Custom callback when loop detected |
 
-Initialize the loop breaker. Returns a cleanup function.
+## Approach 2: Runtime Guards
 
-### `stopLoopBreaker()`
+For cases where you can't use Babel or want fine-grained control:
 
-Stop monitoring and clean up.
+```js
+import { createLoopGuard, createIterationGuard } from 'react-loop-detector';
 
-### `isLoopDetected()`
+// Time-based guard (breaks after 100ms)
+const guard = createLoopGuard(100);
+while (someCondition) {
+  if (guard()) break;
+  // ... loop body
+}
 
-Check if a loop is currently detected.
+// Iteration-based guard (breaks after 10000 iterations)
+const guard = createIterationGuard(10000);
+while (someCondition) {
+  if (guard()) break;
+  // ... loop body
+}
+```
 
-### `resetLoopState()`
+## Why Not Runtime Detection?
 
-Manually reset the detection state after fixing an issue.
+You might wonder: why can't we just detect infinite loops at runtime without modifying code?
 
-## Common Infinite Loop Causes
+The problem is **the main thread is blocked** during an infinite loop. JavaScript is single-threaded, so:
 
-### 1. State in dependency array that's set in effect
+- `setTimeout`/`setInterval` callbacks can't fire
+- `requestAnimationFrame` callbacks can't fire
+- Even Web Workers can't interrupt the main thread
 
-```tsx
-// BAD
+The only reliable solution is to inject checks **inside** the loop itself, which requires either:
+1. Build-time transformation (Babel plugin)
+2. Manual guards in your code
+
+## React-Specific: useEffect Loops
+
+Infinite loops from `useEffect` are different - they're not tight loops but rapid re-renders:
+
+```jsx
+// This causes infinite re-renders, not a tight loop
 useEffect(() => {
   setCount(count + 1);
 }, [count]);
+```
 
-// GOOD - use functional update
+React 18.3 has built-in limits for this:
+- `RE_RENDER_LIMIT = 25` - render-phase setState
+- `NESTED_PASSIVE_UPDATE_LIMIT = 50` - useEffect updates
+
+The Babel plugin won't help with useEffect loops since those aren't `while`/`for` loops. For useEffect issues, fix the root cause:
+
+```jsx
+// Fix: use functional update
 useEffect(() => {
   setCount(c => c + 1);
 }, []); // No dependency on count
-```
 
-### 2. Object/array created during render
-
-```tsx
-// BAD - new object reference every render
-useEffect(() => {
-  fetchData(options);
-}, [{ page: 1 }]); // New object every time!
-
-// GOOD - memoize the object
+// Fix: memoize objects in deps
 const options = useMemo(() => ({ page: 1 }), []);
 useEffect(() => {
   fetchData(options);
 }, [options]);
 ```
 
-### 3. Function not wrapped in useCallback
+## References
 
-```tsx
-// BAD - new function reference every render
-useEffect(() => {
-  onUpdate(data);
-}, [onUpdate]); // onUpdate changes every render
-
-// GOOD - stable function reference
-const stableOnUpdate = useCallback((d) => {
-  console.log(d);
-}, []);
-useEffect(() => {
-  stableOnUpdate(data);
-}, [stableOnUpdate, data]);
-```
-
-## Performance
-
-- **Zero overhead** when no loop is occurring
-- Uses `requestAnimationFrame` for non-blocking monitoring
-- Hooks into existing React DevTools infrastructure
-- Only active in development by default
+- [JS Bin loop-protect](https://github.com/jsbin/loop-protect) - Original implementation
+- [React source: ReactFiberHooks.js](https://github.com/facebook/react/blob/main/packages/react-reconciler/src/ReactFiberHooks.js) - RE_RENDER_LIMIT
+- [React source: ReactFiberWorkLoop.js](https://github.com/facebook/react/blob/main/packages/react-reconciler/src/ReactFiberWorkLoop.js) - NESTED_UPDATE_LIMIT
 
 ## License
 

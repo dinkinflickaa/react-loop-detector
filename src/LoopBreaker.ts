@@ -1,121 +1,140 @@
 /**
- * React Infinite Loop Breaker
+ * Runtime Infinite Loop Breaker
  *
- * A zero-config runtime solution that detects and breaks infinite loops
- * caused by useEffect without requiring any changes to existing code.
+ * A lightweight runtime monitor that detects when the main thread is blocked
+ * by an infinite loop and provides recovery mechanisms.
  *
- * Based on React 18.3's internal detection:
- * - NESTED_PASSIVE_UPDATE_LIMIT = 50
- * - NESTED_UPDATE_LIMIT = 50
- * - RE_RENDER_LIMIT = 25
- *
- * This works by monitoring the event loop and detecting when React
- * is stuck in a tight render loop.
+ * This works by using a heartbeat mechanism - if the heartbeat stops,
+ * the main thread is blocked.
  */
 
 export interface LoopBreakerConfig {
-  /** Maximum renders allowed per detection window (default: 50, matches React) */
-  maxRenders: number;
-  /** Detection window in ms (default: 100) */
-  windowMs: number;
-  /** Whether to throw an error or just warn and break (default: false) */
-  throwOnDetection: boolean;
-  /** Custom handler called when loop is detected */
-  onLoopDetected?: (info: LoopInfo) => void;
-  /** Whether to auto-recover by forcing a state reset (default: true) */
-  autoRecover: boolean;
+  /** Heartbeat interval in ms (default: 50) */
+  heartbeatMs?: number;
+  /** Time without heartbeat to consider blocked (default: 200) */
+  blockedThresholdMs?: number;
+  /** Callback when main thread appears blocked */
+  onBlocked?: (info: BlockedInfo) => void;
   /** Enable debug logging (default: false) */
-  debug: boolean;
+  debug?: boolean;
 }
 
-export interface LoopInfo {
-  renderCount: number;
-  windowMs: number;
+export interface BlockedInfo {
+  blockedForMs: number;
   timestamp: number;
-  componentStack?: string;
 }
 
-const DEFAULT_CONFIG: LoopBreakerConfig = {
-  maxRenders: 50,
-  windowMs: 100,
-  throwOnDetection: false,
-  autoRecover: true,
+const DEFAULT_CONFIG: Required<LoopBreakerConfig> = {
+  heartbeatMs: 50,
+  blockedThresholdMs: 200,
+  onBlocked: () => {},
   debug: false,
 };
 
-// Global state
-let config: LoopBreakerConfig = { ...DEFAULT_CONFIG };
+let config: Required<LoopBreakerConfig> = { ...DEFAULT_CONFIG };
 let isActive = false;
-let renderTimestamps: number[] = [];
-let rafId: number | null = null;
-let lastCheckTime = 0;
-let loopDetected = false;
-let breakerTimeout: ReturnType<typeof setTimeout> | null = null;
-
-// Store original scheduler functions
-let originalSchedulerYield: (() => boolean) | null = null;
+let heartbeatInterval: ReturnType<typeof setInterval> | null = null;
+let lastHeartbeat = 0;
+let workerUrl: string | null = null;
+let worker: Worker | null = null;
 
 /**
- * Initialize the loop breaker. Call once at app startup.
+ * Initialize the loop breaker with a Web Worker monitor.
+ *
+ * The Web Worker runs independently of the main thread, so it can
+ * detect when the main thread is blocked by an infinite loop.
  *
  * @example
  * ```tsx
- * // In your app's entry point (e.g., index.tsx or App.tsx)
  * import { initLoopBreaker } from 'react-loop-detector';
  *
- * if (process.env.NODE_ENV === 'development') {
- *   initLoopBreaker();
- * }
+ * initLoopBreaker({
+ *   onBlocked: (info) => {
+ *     console.error(`Main thread blocked for ${info.blockedForMs}ms!`);
+ *   },
+ * });
  * ```
  */
-export function initLoopBreaker(userConfig: Partial<LoopBreakerConfig> = {}): () => void {
+export function initLoopBreaker(userConfig: LoopBreakerConfig = {}): () => void {
+  if (typeof window === 'undefined') {
+    console.warn('[LoopBreaker] Not in browser environment');
+    return () => {};
+  }
+
   if (isActive) {
-    if (config.debug) {
-      console.log('[LoopBreaker] Already active, updating config');
-    }
     config = { ...config, ...userConfig };
     return stopLoopBreaker;
   }
 
   config = { ...DEFAULT_CONFIG, ...userConfig };
   isActive = true;
-  renderTimestamps = [];
-  loopDetected = false;
+  lastHeartbeat = Date.now();
 
   if (config.debug) {
     console.log('[LoopBreaker] Initialized with config:', config);
   }
 
-  // Hook into React's scheduling
-  hookIntoReactScheduler();
+  // Start heartbeat on main thread
+  heartbeatInterval = setInterval(() => {
+    lastHeartbeat = Date.now();
+  }, config.heartbeatMs);
 
-  // Start the RAF-based monitor
-  startMonitor();
+  // Create Web Worker to monitor main thread
+  try {
+    const workerCode = createWorkerCode();
+    const blob = new Blob([workerCode], { type: 'application/javascript' });
+    workerUrl = URL.createObjectURL(blob);
+    worker = new Worker(workerUrl);
+
+    worker.onmessage = (e) => {
+      if (e.data.type === 'blocked') {
+        handleBlocked(e.data.blockedForMs);
+      }
+    };
+
+    worker.postMessage({
+      type: 'start',
+      heartbeatMs: config.heartbeatMs,
+      blockedThresholdMs: config.blockedThresholdMs,
+    });
+
+    // Heartbeat to worker
+    setInterval(() => {
+      worker?.postMessage({ type: 'heartbeat', timestamp: Date.now() });
+    }, config.heartbeatMs);
+  } catch (e) {
+    if (config.debug) {
+      console.warn('[LoopBreaker] Web Worker not available, using fallback');
+    }
+    // Fallback: use rAF-based detection (less reliable when blocked)
+    startRAFMonitor();
+  }
 
   return stopLoopBreaker;
 }
 
 /**
- * Stop the loop breaker and clean up.
+ * Stop the loop breaker and clean up resources.
  */
 export function stopLoopBreaker(): void {
   if (!isActive) return;
 
   isActive = false;
 
-  if (rafId !== null) {
-    cancelAnimationFrame(rafId);
-    rafId = null;
+  if (heartbeatInterval) {
+    clearInterval(heartbeatInterval);
+    heartbeatInterval = null;
   }
 
-  if (breakerTimeout !== null) {
-    clearTimeout(breakerTimeout);
-    breakerTimeout = null;
+  if (worker) {
+    worker.terminate();
+    worker = null;
   }
 
-  unhookFromReactScheduler();
-  renderTimestamps = [];
-  loopDetected = false;
+  if (workerUrl) {
+    URL.revokeObjectURL(workerUrl);
+    workerUrl = null;
+  }
 
   if (config.debug) {
     console.log('[LoopBreaker] Stopped');
@@ -123,286 +142,129 @@ export function stopLoopBreaker(): void {
 }
 
 /**
- * Manually record a render (used internally and for testing)
+ * Check if the main thread is currently detected as blocked.
  */
-export function recordRender(): void {
-  if (!isActive) return;
-
-  const now = performance.now();
-  renderTimestamps.push(now);
-
-  // Prune old timestamps
-  const cutoff = now - config.windowMs;
-  renderTimestamps = renderTimestamps.filter((t) => t > cutoff);
-
-  if (config.debug && renderTimestamps.length % 10 === 0) {
-    console.log(`[LoopBreaker] Render count: ${renderTimestamps.length}/${config.maxRenders}`);
-  }
-
-  // Check for loop
-  if (renderTimestamps.length >= config.maxRenders && !loopDetected) {
-    handleLoopDetected();
-  }
-}
-
-/**
- * Check if a loop is currently detected
- */
-export function isLoopDetected(): boolean {
-  return loopDetected;
-}
-
-/**
- * Reset the loop detection state (call after fixing the issue)
- */
-export function resetLoopState(): void {
-  loopDetected = false;
-  renderTimestamps = [];
-
-  if (config.debug) {
-    console.log('[LoopBreaker] State reset');
-  }
+export function isBlocked(): boolean {
+  return Date.now() - lastHeartbeat > config.blockedThresholdMs;
 }
 
 // ============ Internal Functions ============
 
-function startMonitor(): void {
-  const checkLoop = () => {
+function createWorkerCode(): string {
+  return `
+    let lastHeartbeat = Date.now();
+    let heartbeatMs = 50;
+    let blockedThresholdMs = 200;
+    let checkInterval = null;
+
+    self.onmessage = function(e) {
+      if (e.data.type === 'start') {
+        heartbeatMs = e.data.heartbeatMs || 50;
+        blockedThresholdMs = e.data.blockedThresholdMs || 200;
+
+        checkInterval = setInterval(function() {
+          const now = Date.now();
+          const elapsed = now - lastHeartbeat;
+
+          if (elapsed > blockedThresholdMs) {
+            self.postMessage({ type: 'blocked', blockedForMs: elapsed });
+          }
+        }, heartbeatMs);
+      } else if (e.data.type === 'heartbeat') {
+        lastHeartbeat = e.data.timestamp;
+      } else if (e.data.type === 'stop') {
+        if (checkInterval) clearInterval(checkInterval);
+      }
+    };
+  `;
+}
+
+function startRAFMonitor(): void {
+  let lastRAF = performance.now();
+
+  function check() {
     if (!isActive) return;
 
     const now = performance.now();
+    const elapsed = now - lastRAF;
 
-    // If no RAF callback for too long, we might be in a tight loop
-    if (lastCheckTime > 0) {
-      const elapsed = now - lastCheckTime;
-
-      // If more than 200ms since last RAF, something is blocking
-      if (elapsed > 200 && renderTimestamps.length > 10) {
-        if (config.debug) {
-          console.warn(`[LoopBreaker] RAF delayed by ${elapsed.toFixed(0)}ms`);
-        }
-      }
+    // If RAF callback is significantly delayed, main thread might be blocked
+    if (elapsed > config.blockedThresholdMs) {
+      handleBlocked(elapsed);
     }
 
-    lastCheckTime = now;
+    lastRAF = now;
+    requestAnimationFrame(check);
+  }
 
-    // Prune old timestamps
-    const cutoff = now - config.windowMs;
-    renderTimestamps = renderTimestamps.filter((t) => t > cutoff);
-
-    rafId = requestAnimationFrame(checkLoop);
-  };
-
-  rafId = requestAnimationFrame(checkLoop);
+  requestAnimationFrame(check);
 }
 
-function handleLoopDetected(): void {
-  loopDetected = true;
-
-  const info: LoopInfo = {
-    renderCount: renderTimestamps.length,
-    windowMs: config.windowMs,
+function handleBlocked(blockedForMs: number): void {
+  const info: BlockedInfo = {
+    blockedForMs,
     timestamp: Date.now(),
-    componentStack: captureComponentStack(),
   };
 
-  // Log the error
-  console.error(
-    `[LoopBreaker] Infinite loop detected!\n` +
-      `${info.renderCount} renders in ${config.windowMs}ms\n\n` +
-      `This is similar to React's error:\n` +
-      `"Maximum update depth exceeded. This can happen when a component ` +
-      `repeatedly calls setState inside useEffect."\n\n` +
-      `Common causes:\n` +
-      `1. useEffect sets state that's in its dependency array\n` +
-      `2. Object/array in deps created during render (new reference each time)\n` +
-      `3. Function in deps not wrapped in useCallback\n` +
-      (info.componentStack ? `\nComponent stack:\n${info.componentStack}` : '')
-  );
-
-  // Call user handler
-  config.onLoopDetected?.(info);
-
-  // Break the loop
-  if (config.autoRecover) {
-    breakLoop();
+  if (config.debug) {
+    console.warn(`[LoopBreaker] Main thread blocked for ${blockedForMs}ms`);
   }
 
-  if (config.throwOnDetection) {
-    throw new Error(
-      `[LoopBreaker] Infinite loop detected: ${info.renderCount} renders in ${config.windowMs}ms`
-    );
-  }
+  config.onBlocked(info);
 }
 
-function breakLoop(): void {
-  // Clear render tracking
-  renderTimestamps = [];
+// ============ Loop Guard Function ============
 
-  // Schedule a break by yielding to the event loop
-  // This allows React to stop its current work
-  if (breakerTimeout !== null) {
-    clearTimeout(breakerTimeout);
-  }
+/**
+ * A guard function to be called inside loops.
+ * Breaks the loop if it runs too long.
+ *
+ * @example
+ * ```js
+ * const guard = createLoopGuard(100); // 100ms timeout
+ * while (condition) {
+ *   if (guard()) break;
+ *   // ... loop body
+ * }
+ * ```
+ */
+export function createLoopGuard(timeoutMs = 100): () => boolean {
+  const startTime = Date.now();
 
-  // Force a macro-task break
-  breakerTimeout = setTimeout(() => {
-    if (config.debug) {
-      console.log('[LoopBreaker] Loop broken, resetting state');
+  return function shouldBreak(): boolean {
+    if (Date.now() - startTime > timeoutMs) {
+      console.error(`[LoopGuard] Loop exceeded ${timeoutMs}ms timeout`);
+      return true;
     }
-
-    // Reset after a delay to allow recovery
-    setTimeout(() => {
-      loopDetected = false;
-      renderTimestamps = [];
-    }, 1000);
-  }, 0);
-
-  // Also try to interrupt via MessageChannel (higher priority)
-  try {
-    const channel = new MessageChannel();
-    channel.port1.onmessage = () => {
-      // This runs between React batches
-      if (config.debug) {
-        console.log('[LoopBreaker] MessageChannel interrupt fired');
-      }
-    };
-    channel.port2.postMessage(undefined);
-  } catch {
-    // MessageChannel not available
-  }
+    return false;
+  };
 }
 
-function hookIntoReactScheduler(): void {
-  // Try to hook into React's internals via __REACT_DEVTOOLS_GLOBAL_HOOK__
-  const hook = (globalThis as Record<string, unknown>).__REACT_DEVTOOLS_GLOBAL_HOOK__ as
-    | { onCommitFiberRoot?: (id: unknown, root: unknown) => void }
-    | undefined;
+/**
+ * A guard function that limits iterations.
+ *
+ * @example
+ * ```js
+ * const guard = createIterationGuard(10000);
+ * while (condition) {
+ *   if (guard()) break;
+ *   // ... loop body
+ * }
+ * ```
+ */
+export function createIterationGuard(maxIterations = 10000): () => boolean {
+  let count = 0;
 
-  if (hook) {
-    const originalOnCommit = hook.onCommitFiberRoot;
-
-    hook.onCommitFiberRoot = (id: unknown, root: unknown) => {
-      recordRender();
-      originalOnCommit?.call(hook, id, root);
-    };
-
-    if (config.debug) {
-      console.log('[LoopBreaker] Hooked into React DevTools');
+  return function shouldBreak(): boolean {
+    count++;
+    if (count > maxIterations) {
+      console.error(`[LoopGuard] Loop exceeded ${maxIterations} iterations`);
+      return true;
     }
-  } else {
-    // Fallback: Create a fake DevTools hook
-    (globalThis as Record<string, unknown>).__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
-      supportsFiber: true,
-      inject: () => {},
-      onCommitFiberRoot: () => {
-        recordRender();
-      },
-      onCommitFiberUnmount: () => {},
-    };
-
-    if (config.debug) {
-      console.log('[LoopBreaker] Created React DevTools hook');
-    }
-  }
-
-  // Also try to intercept scheduler if available
-  try {
-    const scheduler = (globalThis as Record<string, unknown>).scheduler as
-      | { unstable_shouldYield?: () => boolean }
-      | undefined;
-
-    if (scheduler?.unstable_shouldYield) {
-      originalSchedulerYield = scheduler.unstable_shouldYield;
-      scheduler.unstable_shouldYield = () => {
-        if (loopDetected) {
-          return true; // Force yield when loop detected
-        }
-        return originalSchedulerYield!();
-      };
-
-      if (config.debug) {
-        console.log('[LoopBreaker] Hooked into React Scheduler');
-      }
-    }
-  } catch {
-    // Scheduler not available
-  }
+    return false;
+  };
 }
 
-function unhookFromReactScheduler(): void {
-  // Restore scheduler
-  if (originalSchedulerYield) {
-    try {
-      const scheduler = (globalThis as Record<string, unknown>).scheduler as
-        | { unstable_shouldYield?: () => boolean }
-        | undefined;
+// ============ Re-exports for API compatibility ============
 
-      if (scheduler) {
-        scheduler.unstable_shouldYield = originalSchedulerYield;
-      }
-    } catch {
-      // Ignore
-    }
-    originalSchedulerYield = null;
-  }
-}
-
-function captureComponentStack(): string | undefined {
-  try {
-    // Try to get component stack from React's internals
-    const hook = (globalThis as Record<string, unknown>).__REACT_DEVTOOLS_GLOBAL_HOOK__ as
-      | { getFiberRoots?: (id: number) => Set<{ current?: { child?: FiberNode } }> }
-      | undefined;
-
-    if (hook?.getFiberRoots) {
-      const roots = hook.getFiberRoots(1);
-      if (roots.size > 0) {
-        const root = roots.values().next().value;
-        if (root?.current?.child) {
-          return buildComponentStack(root.current.child);
-        }
-      }
-    }
-  } catch {
-    // Ignore errors
-  }
-
-  // Fallback: Use Error stack
-  const err = new Error();
-  return err.stack
-    ?.split('\n')
-    .filter((line) => line.includes('at ') && !line.includes('LoopBreaker'))
-    .slice(0, 10)
-    .join('\n');
-}
-
-interface FiberNode {
-  type?: { name?: string; displayName?: string } | string;
-  return?: FiberNode;
-  child?: FiberNode;
-  sibling?: FiberNode;
-}
-
-function buildComponentStack(fiber: FiberNode, depth = 0): string {
-  if (depth > 20) return '...';
-
-  const parts: string[] = [];
-
-  let current: FiberNode | undefined = fiber;
-  while (current && parts.length < 15) {
-    const name = getFiberName(current);
-    if (name && !name.startsWith('_')) {
-      parts.push(`  at ${name}`);
-    }
-    current = current.return;
-  }
-
-  return parts.join('\n');
-}
-
-function getFiberName(fiber: FiberNode): string | null {
-  if (!fiber.type) return null;
-  if (typeof fiber.type === 'string') return fiber.type;
-  return fiber.type.displayName || fiber.type.name || null;
-}
+export { createLoopGuard as guard };
